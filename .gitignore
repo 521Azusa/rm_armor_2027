@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.coverage
+runs/
+.env
+.env.*
+*.log
+*.jsonl
+samples/board4.jpg
+config/*.local.json
+.vscode/
+.idea/
+.DS_Store
