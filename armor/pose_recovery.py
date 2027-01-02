@@ -1,7 +1,7 @@
 """Find the visible part of a previously seen plate without assuming that its whole outline survives."""
 import cv2 as cv
 import numpy as np
-from .geometry import dot_evidence
+from .geometry import dot_scores
 from .synthetic import UNIT
 
 
@@ -44,7 +44,7 @@ def transport(prev, current, q):
     return result
 
 
-def verify(frame, q, team):
+def verify(frame, q, team, digit):
     # A support check in the central numeral protects against background drift.
     tile = cv.warpPerspective(frame, cv.getPerspectiveTransform(q, UNIT * 80 + 10), (101, 101))
     b, g, r = cv.split(tile)
@@ -52,4 +52,7 @@ def verify(frame, q, team):
     active = cv.subtract(channel, other)[20:81, 20:81]
     if np.percentile(active, 94) < 19:
         return 0.0
-    return dot_evidence(channel, UNIT * 80 + 10)
+    scores = dot_scores(channel, UNIT * 80 + 10)
+    if scores[digit] < max(scores.values()):
+        return 0.0
+    return scores[digit]

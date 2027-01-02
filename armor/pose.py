@@ -5,7 +5,8 @@ from pathlib import Path
 import numpy as np
 import cv2 as cv
 from .pose_recovery import transport, verify
-from .detect import Detection, Reading
+from .detect import Detection
+from .geometry import PRINT_DIGITS
 
 # Perpendicular distances between opposite lamp centrelines on the red 4 print.
 BOARD4_SPAN_MM = (105.0, 93.0)
@@ -298,12 +299,12 @@ class PoseEngine:
                 or not obs.pose
                 or obs.used.sum() < 9
                 or t.flow
-                or (t.digit == 4 and t.last.four_score < 0.84)
+                or (t.digit in PRINT_DIGITS and t.last.score_for(t.digit) < 0.84)
             )
-            if uncertain and prior is not None and t.digit == 4:
+            if uncertain and prior is not None and t.digit in PRINT_DIGITS:
                 hint = transport(self.gray, gray, prior)
                 if hint is not None:
-                    match = verify(frame, hint, t.last.team)
+                    match = verify(frame, hint, t.last.team, t.digit)
                     if match > 0.53:
                         alternative = self.observe(frame, hint, t.last.team, previous)
                         q = fit_observed(alternative)
@@ -326,9 +327,7 @@ class PoseEngine:
                             obs.recovered = True
                             t.quad = q.copy()
                             t.velocity = 0.6 * t.velocity + 0.4 * (q - prior).mean(0)
-                            t.last = Detection(
-                                t.last.team, Reading(q, 4, match), None, match, match
-                            )
+                            t.last = Detection.local_print(t.last.team, q, t.digit, match)
                             t.local = True
                             if t.missing and not t.flow:
                                 t.hits += 1

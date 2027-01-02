@@ -1,7 +1,15 @@
 """Recover a printed dot panel from the paper-to-black border, independent of red connectivity."""
 import numpy as np
 import cv2 as cv
-from .geometry import intersect, dot_evidence, fit_border, refine_dots
+from .geometry import (
+    PRINT_DIGITS,
+    intersect,
+    dot_scores,
+    dot_template,
+    orient_print,
+    fit_border,
+    refine_dots,
+)
 from .synthetic import UNIT
 
 
@@ -66,14 +74,17 @@ def print_quad(c, q, channel, green, diff, scales):
     H = cv.getPerspectiveTransform(UNIT, shell)
     for scale in scales:
         inner = cv.perspectiveTransform((0.5 + (UNIT - 0.5) * scale)[None], H)[0]
-        if dot_evidence(channel, inner) < 0.42:
+        strength, shift = orient_print(channel, inner, 0.48)
+        if strength < 0.42:
             continue
-        fit = fit_border(channel, inner)
-        if dot_evidence(channel, fit) < 0.66:
+        fit = fit_border(channel, np.roll(inner, shift, axis=0))
+        if max(dot_scores(channel, fit).values()) < 0.66:
             continue
         fit = refine_dots(channel, green, fit)
-        value = dot_evidence(channel, fit)
-        if value < 0.68:
+        scores = dot_scores(channel, fit)
+        digit = max(scores, key=scores.get)
+        value = scores[digit]
+        if value < 0.68 or abs(scores[4] - scores[7]) < 0.08:
             continue
         to_tile = cv.getPerspectiveTransform(fit, UNIT * 64 + 12)
         hue = cv.warpPerspective(diff, to_tile, (89, 89))
@@ -89,13 +100,19 @@ def print_quad(c, q, channel, green, diff, scales):
             continue
         if not cv.isContourConvex(fit):
             continue
-        return fit, value
+        return fit, scores
 
 
-def recover_print(channel, green, other, minimum):
-    """Fallback for a single print. Try the lit perimeter, black backing and chroma."""
+def recover_prints(channel, green, other, minimum, known=()):
+    """Check all remaining print candidates, including a weak second plate."""
+    covered = list(known)
     diff = cv.subtract(channel, cv.addWeighted(other, 0.5, green, 0.5, 0))
-    if cv.countNonZero(cv.compare(diff, 24, cv.CMP_GT)) < 55:
+    # Skip further contour scans if all colored pixels belong to known boards.
+    residual = cv.compare(diff, 24, cv.CMP_GT)
+    for q in covered:
+        centre = q.mean(0)
+        cv.fillConvexPoly(residual, np.rint(centre + 1.15 * (q - centre)).astype("i"), 0)
+    if cv.countNonZero(residual) < 55:
         return
     for plane, level, scales in (
         (channel, 148, (0.93, 1.06)),
@@ -107,6 +124,10 @@ def recover_print(channel, green, other, minimum):
         if plane is not green:
             mask = cv.morphologyEx(mask, cv.MORPH_CLOSE, np.ones((5, 5), "uint8"))
         for c, q in backing(mask, minimum):
+            if covered and any(
+                cv.pointPolygonTest(k, tuple(q.mean(0)), False) >= 0 for k in covered
+            ):
+                continue
             x, y, w, h = cv.boundingRect(q)
             if (
                 cv.countNonZero(cv.compare(diff[y : y + h, x : x + w], 20, cv.CMP_GT))
@@ -115,14 +136,20 @@ def recover_print(channel, green, other, minimum):
                 continue
             candidate = print_quad(c, q, channel, green, diff, scales)
             if candidate is not None:
-                return candidate
+                covered.append(candidate[0])
+                yield candidate
 
 
-def local_templates():
-    from .geometry import dot_template
+def recover_print(channel, green, other, minimum, digit=4):
+    """Compatibility helper for callers looking for a single printed digit."""
+    for q, scores in recover_prints(channel, green, other, minimum):
+        if max(scores, key=scores.get) == digit:
+            return q, scores[digit]
 
+
+def local_templates(digit):
     # Blur the dot pattern at approximately the pitch of the distant print.
-    glyph = dot_template()
+    glyph = dot_template(digit)
     glyph[0, 1:-1] = glyph[-1, 1:-1] = 0.8
     glyph[1:-1, 0] = glyph[1:-1, -1] = 0.8
     bank = []
@@ -134,11 +161,11 @@ def local_templates():
     return bank
 
 
-BANK = local_templates()
+BANK = {d: local_templates(d) for d in PRINT_DIGITS}
 
 
-def recheck(frame, predicted, team):
-    """Search near an existing 4 track. Return no measurement without visual support."""
+def recheck(frame, predicted, team, digit=4):
+    """Search near an existing print track. Return no measurement without visual support."""
     if not cv.isContourConvex(predicted) or cv.contourArea(predicted) < 400:
         return
     # The template contains both numeral and border. Its actual size is allowed
@@ -150,7 +177,7 @@ def recheck(frame, predicted, team):
     image = cv.GaussianBlur(channel, (5, 5), 1.15).astype("f")
     best = 0.53
     q = None
-    for pattern in BANK:
+    for pattern in BANK[digit]:
         _, value, _, loc = cv.minMaxLoc(cv.matchTemplate(image, pattern, cv.TM_CCOEFF_NORMED))
         if value > best:
             best = value
@@ -160,8 +187,9 @@ def recheck(frame, predicted, team):
     if q is None:
         return
     fit = fit_border(channel, q)
-    score = dot_evidence(channel, fit)
-    if score < 0.71:
+    scores = dot_scores(channel, fit)
+    score = scores[digit]
+    if score < 0.71 or score - max(v for k, v in scores.items() if k != digit) < 0.08:
         return
     M = cv.getPerspectiveTransform(fit, UNIT * 64 + 12)
     diff = cv.subtract(channel, cv.addWeighted(other, 0.5, g, 0.5, 0))

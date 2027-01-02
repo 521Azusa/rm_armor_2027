@@ -11,13 +11,23 @@ import numpy as np
 from armor import demo
 from armor.pose import BOARD4_SPAN_MM, Camera, PoseEngine
 from armor.pose_view import PoseView
+from armor.rotor import DEFAULT_TILT_DEG, RADIUS_MM, HORIZON_S
 from armor.detect import Detector, MODEL
 from armor.tracker import Tracker
+from armor.geometry import PRINT_DIGITS
 from armor.view import Dashboard, SIZE, CornerView
 
 ROOT = Path(__file__).resolve().parent
 SAMPLE = ROOT / "samples/board4.png"
+SAMPLE7 = ROOT / "samples/board7.png"
 HIK_CALIB = ROOT / "config/mv-cs016-10uc.json"
+
+
+def parse_digits(value):
+    fields = value.split(",")
+    if any(len(x) != 1 or x not in "0123456789" for x in fields):
+        raise argparse.ArgumentTypeError("请输入单个数字或用逗号分隔的数字，如 4,7")
+    return frozenset(map(int, fields))
 
 
 def parse():
@@ -27,12 +37,27 @@ def parse():
     p.add_argument("--jsonl", type=Path, help="逐帧记录，坐标基于裁剪后的输入")
     p.add_argument("--show", action="store_true", help="空格暂停、N 单步、C 切换角点、V 切换视图、S 保存原帧、Q 退出")
     p.add_argument(
-        "--view", choices=["pose", "corners", "compare"], default="pose", help="P 位姿、C 角点、V 对比"
+        "--view", choices=["pose", "corners", "compare", "rotor", "prediction"], default="pose",
+        help="P 位姿、C 角点、V 对比，5 整车视图 rotor，6 预测视图 prediction"
     )
     p.add_argument(
         "--points", choices=["auto", "lines"], default="auto", help="优先显示可分辨的切角灯点，或始终显示四条边线的交点"
     )
-    p.add_argument("--digit", type=int, choices=range(10), help="过滤识别结果，不强制编号")
+    p.add_argument(
+        "--digit", "--digits", type=parse_digits, metavar="N[,N]", help="过滤识别结果，例如 4,7 或 7"
+    )
+    p.add_argument(
+        "--motion", choices=["moving", "fixed"], default="moving",
+        help="整车视图默认 V5.1 移动轴心，fixed 使用 V5 固定轴",
+    )
+    p.add_argument(
+        "--forecast-ms", type=int, default=round(1000 * HORIZON_S),
+        help="整车及预测视图的外推时间，20 到 300 ms，默认 %(default)d ms",
+    )
+    p.add_argument(
+        "--tilt-deg", type=float, default=DEFAULT_TILT_DEG,
+        help="V5 板面倾角，朝上为正，默认 %(default)g 度",
+    )
     p.add_argument("--bili-layout", action="store_true", help="裁剪参考视频的左侧画面，仅用于相同排版的 16:9 视频")
     p.add_argument(
         "--camera-size",
@@ -59,6 +84,16 @@ def parse():
         p.error("运行时间须大于零")
     if args.source == "hik" and args.calib is None:
         args.calib = HIK_CALIB
+    if not 20 <= args.forecast_ms <= 300:
+        p.error("--forecast-ms 应为 20 到 300 之间的整数")
+    if args.view in ("rotor", "prediction"):
+        if not args.calib:
+            p.error("V5 需要 --calib 指定标定文件，hik 自动读取海康标定")
+        if not -45 <= args.tilt_deg <= 45:
+            p.error("V5 板面倾角应在 -45 到 45 度之间")
+        if args.digit is not None and args.digit != {4, 7}:
+            p.error("V5 需要同时识别 4、7 两种板")
+        args.digit = frozenset((4, 7))
     if args.calib and args.bili_layout:
         p.error("标定配置不适用于参考视频裁剪")
     if args.source != "hik" and (args.exposure is not None or args.gain is not None):
@@ -66,11 +101,11 @@ def parse():
     if args.source == "hik" and not (args.show or args.output or args.jsonl):
         args.show = True
     use_sticker = (
-        args.digit == 4
+        bool(args.digit and args.digit.intersection(PRINT_DIGITS))
         or args.source.isdecimal()
         or args.source == "hik"
         or Path(args.source).resolve()
-        in (SAMPLE, ROOT / "samples/board4.jpg", ROOT / "samples/board4-motion.mp4")
+        in (SAMPLE, SAMPLE7, ROOT / "samples/board4.jpg", ROOT / "samples/board4-motion.mp4")
     )
     args.default_span = BOARD4_SPAN_MM if use_sticker else None
     if (
@@ -112,7 +147,13 @@ def open_source(source, camera_size="1280x720", exposure=None, gain=None):
             frame = cv.imread(source)
             if frame is None:
                 raise ValueError("图片解码失败")
-            return iter([frame]), 1, 0, "贴纸实拍" if Path(source).resolve() == SAMPLE else "单帧图像", None
+            return (
+                iter([frame]),
+                1,
+                0,
+                "贴纸实拍" if Path(source).resolve() in (SAMPLE, SAMPLE7) else "单帧图像",
+                None,
+            )
     camera = source.isdecimal()
     cap = cv.VideoCapture(int(source) if camera else source)
     if not cap.isOpened():
@@ -185,6 +226,7 @@ def record(t):
         if t.missing
         else "measured",
         grid4=None if t.missing else round(t.last.four_score, 4),
+        grid7=None if t.missing else round(t.last.seven_score, 4),
         missing=t.missing,
         ten=t.observation.record() if getattr(t, "observation", None) else None,
         edge=branch(t.last.edge),
@@ -213,6 +255,7 @@ def main():
             if dest.resolve() in (
                 Path(args.source).resolve(),
                 SAMPLE,
+                SAMPLE7,
                 ROOT / "samples/reference.png",
                 MODEL,
                 ROOT / "samples/board4.jpg",
@@ -222,9 +265,19 @@ def main():
                 raise ValueError("输出路径不能覆盖输入文件或内置样例")
             dest.parent.mkdir(exist_ok=True, parents=True)
 
-    engine = None
+    engine = vehicle = None
+    v5 = args.view in ("rotor", "prediction")
+    if v5:
+        from armor.vehicle import Vehicle, FrameClock
+        from armor.rotor_view import RotorView
+        from armor.prediction_view import PredictionView
+        clock = FrameClock()
 
     def create_view():
+        if args.view == "prediction":
+            return PredictionView(vehicle) if vehicle else None
+        if args.view == "rotor":
+            return RotorView(vehicle) if vehicle else None
         if args.view == "pose":
             view = PoseView()
             if engine:
@@ -246,6 +299,8 @@ def main():
             expected = json.loads(HIK_CALIB.read_text())["model"]
             if cap.model != expected:
                 raise ValueError(f"当前相机为 {cap.model}，请用 --calib 指定对应标定文件")
+        if v5 and args.source == "hik":
+            cap.enable_timing()
         if args.jsonl:
             log = args.jsonl.open("w", encoding="utf8")
         if path and fps:
@@ -273,22 +328,37 @@ def main():
                         flush=True,
                     )
                 engine = PoseEngine(camera)
+                if v5:
+                    vehicle = Vehicle(camera, args.tilt_deg, motion=args.motion,
+                                      horizon_s=args.forecast_ms / 1000)
+                    if args.show or path:
+                        dashboard = create_view()
+                    version = "V5.1 移动中心" if vehicle.moving else "V5 固定轴"
+                    if args.view == "prediction":
+                        version = "V5.2 预测视图 / " + ("移动中心" if vehicle.moving else "固定轴")
+                    print(f"{version} | +{vehicle.forecast_ms} ms | 四板 4/7/4/7 | 半径 {RADIUS_MM:g} mm | "
+                          f"倾角 {args.tilt_deg:+g}° | {vehicle.hint} | R 重置", flush=True)
                 if isinstance(dashboard, PoseView):
                     dashboard.camera = engine.camera
                 print(
-                    "V4",
+                    version if v5 else "V4",
                     frame.shape[1::-1],
                     "span",
                     engine.camera.span,
                     engine.camera.unit,
                     flush=True,
                 )
+            if v5:
+                capture_time = clock.update(cap, live, start, fps)
             tick = perf_counter()
             det = detector(frame)
             if args.digit is not None:
-                det = [item for item in det if item.digit == args.digit]
+                det = [item for item in det if item.digit in args.digit]
             tracks = tracker.step(det, frame)
             engine.step(frame, tracks)
+            if v5:
+                vehicle.step(capture_time, tracks)
+                vehicle.preview.update(vehicle, frame.shape[1::-1])
             ms = 1000 * (perf_counter() - tick)
             timings.append(ms)
             seen += len(det)
@@ -301,6 +371,13 @@ def main():
                     f"累计检出 {seen} 块次 | 本帧位姿 {sum(bool(t.observation and t.observation.pose) for t in tracks)}",
                     flush=True,
                 )
+                if v5 and vehicle.moving:
+                    info = vehicle.record()
+                    print(f"{version} {vehicle.hint} | 轴心 mm {info['axis_center_mm']} | "
+                          f"速度 mm/s {info['velocity_mm_s']} | 时钟 {clock.source}", flush=True)
+                elif v5:
+                    print(f"V5 {vehicle.hint} | 有效位置 {vehicle.positions} | 横向跨度 "
+                          f"{vehicle.spread} mm | 时钟 {clock.source}", flush=True)
                 next_report = start + 5
             if log:
                 data = dict(
@@ -315,10 +392,18 @@ def main():
                     K=engine.camera.K.tolist(),
                     dist=engine.camera.D.tolist(),
                 )
+                if v5:
+                    data.update(capture_s=capture_time, clock=clock.source,
+                                camera_frame=getattr(cap, "frame_number", None),
+                                device_ticks=getattr(cap, "ticks", None),
+                                tick_hz=getattr(cap, "tick_hz", None),
+                                vehicle=vehicle.record(), preview=vehicle.preview.record())
                 log.write(json.dumps(data, separators=(",", ":")) + "\n")
                 if count % 8 == 0:
                     log.flush()
             if dashboard:
+                if v5 and isinstance(dashboard, (RotorView, PredictionView)) and args.source == "hik":
+                    dashboard.settings = f"{cap.exposure:.0f} µs    {cap.gain:.1f} dB"
                 if isinstance(dashboard, PoseView) and args.source == "hik":
                     dashboard.hik_settings = f"{cap.exposure:.0f} µs    {cap.gain:.1f} dB"
                 if isinstance(dashboard, PoseView) and args.seconds:
@@ -348,12 +433,17 @@ def main():
                         key = 27
                     if key == 255 and paused:
                         continue
-                    if key in (ord("c"), ord("p"), ord("v")):
+                    if v5 and key in (ord("r"), ord("R")):
+                        vehicle.reset()
+                        tracker = Tracker(args.hold)
+                        engine = PoseEngine(camera)
+                        print(f"已重置 | {vehicle.hint}", flush=True)
+                        key = ord("6") if args.view == "prediction" else ord("5")
+                    if key in (ord("c"), ord("p"), ord("v")) or (v5 and key in (ord("5"), ord("6"))):
                         if key == ord("c") and args.view == "corners":
                             args.points = "auto" if args.points == "lines" else "lines"
-                        args.view = {ord("c"): "corners", ord("p"): "pose", ord("v"): "compare"}[
-                            key
-                        ]
+                        args.view = {ord("c"): "corners", ord("p"): "pose", ord("v"): "compare",
+                                     ord("5"): "rotor", ord("6"): "prediction"}[key]
                         dashboard = create_view()
                         cv.imshow(
                             "RMU 2027",

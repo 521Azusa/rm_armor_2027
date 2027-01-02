@@ -2,6 +2,7 @@
 import ctypes as ct
 import os
 import sys
+from time import perf_counter_ns
 from contextlib import ExitStack
 from pathlib import Path
 import numpy as np
@@ -78,12 +79,28 @@ class HikCamera:
         check(self.cam.MV_CC_GetFloatValue(key, value), f"回读 {key}")
         return value.fCurValue
 
+    def enable_timing(self):
+        # Some USB models don't expose a tick frequency. Never guess the tick unit.
+        self.tick_hz = 0
+        if hasattr(self.cam, "MV_CC_GetIntValueEx") and hasattr(self.sdk, "MVCC_INTVALUE_EX"):
+            value = self.sdk.MVCC_INTVALUE_EX()
+            for name in ("TimestampTickFrequency", "GevTimestampTickFrequency"):
+                if not self.cam.MV_CC_GetIntValueEx(name, value) and value.nCurValue > 0:
+                    self.tick_hz = int(value.nCurValue)
+                    break
+        print(f"V5 设备时钟 {self.tick_hz} Hz" if self.tick_hz else
+              "V5 设备时钟频率不可用，使用取帧单调时钟", flush=True)
+
     def read(self):
         sdk = self.sdk
         frame = sdk.MV_FRAME_OUT()
         check(self.cam.MV_CC_GetImageBuffer(frame, 1500), "取帧")
         try:
+            self.arrival_ns = perf_counter_ns()
             info = frame.stFrameInfo
+            if hasattr(self, "tick_hz"):
+                self.frame_number = int(info.nFrameNum)
+                self.ticks = (int(info.nDevTimeStampHigh) << 32) | int(info.nDevTimeStampLow)
             if not frame.pBufAddr or not info.nWidth or not info.nHeight:
                 raise RuntimeError("海康相机返回空帧")
             # Own the BGR buffer before returning the SDK's acquisition buffer.

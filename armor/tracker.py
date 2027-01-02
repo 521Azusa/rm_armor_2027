@@ -4,9 +4,9 @@ from collections import deque
 import numpy as np
 import cv2 as cv
 from .flow import follow
-from .geometry import projected_center, chamfer_points
+from .geometry import PRINT_DIGITS, projected_center, chamfer_points, dot_scores
 from scipy.optimize import linear_sum_assignment
-from .detect import Detection, Reading
+from .detect import Detection
 from .print_panel import recheck
 
 
@@ -75,6 +75,15 @@ class Tracker:
                 if dist > 1.7 + 0.38 * t.missing or size_change > 0.77:
                     continue
                 different = t.digit is not None and d.digit is not None and t.digit != d.digit
+                # Do not inherit a contradictory sticker ID when plates cross.
+                if (
+                    different
+                    and t.digit in PRINT_DIGITS
+                    and d.digit in PRINT_DIGITS
+                    and t.last.score_for(t.digit) > 0.70
+                    and d.score_for(d.digit) > 0.70
+                ):
+                    continue
                 costs[i, j] = dist + 0.65 * size_change + 1.25 * different
         matched, updated = set(), set()
         for i, j in zip(*linear_sum_assignment(costs)):
@@ -88,12 +97,12 @@ class Tracker:
                 if (
                     frame is not None
                     and self.hold
-                    and t.digit == 4
-                    and t.last.four_score > 0.65
+                    and t.digit in PRINT_DIGITS
+                    and t.last.score_for(t.digit) > 0.65
                     and t.hits >= 2
                     and t.missing <= 2
                 ):
-                    recovered_print = recheck(frame, t.quad, t.last.team)
+                    recovered_print = recheck(frame, t.quad, t.last.team, t.digit)
                     if recovered_print is not None:
                         q, match = recovered_print
                         duplicate = any(
@@ -103,17 +112,19 @@ class Tracker:
                             for v in self.tracks
                         )
                         if not duplicate:
-                            t.update(
-                                Detection(
-                                    t.last.team, Reading(q, 4, match), None, 0.85 * match, match
-                                )
-                            )
+                            t.update(Detection.local_print(t.last.team, q, t.digit, match))
                             t.local = True
                             continue
                 before = t.quad - t.velocity
                 recovered = None
                 if gray is not None and t.missing < self.hold and (not t.missing or t.flow):
                     recovered = follow(self.previous, gray, frame, before, t.last.team)
+                if recovered is not None and t.digit in PRINT_DIGITS:
+                    # Shared borders can pass LK even if the numeral has changed.
+                    plane = cv.extractChannel(frame, 2 if t.last.team == "red" else 0)
+                    scores = dot_scores(plane, recovered)
+                    if max(scores.values()) > 0.72 and scores[t.digit] < max(scores.values()) - 0.1:
+                        recovered = None
                 t.flow = recovered is not None
                 if t.flow:
                     t.velocity = 0.45 * t.velocity + 0.55 * (recovered - before).mean(0)
@@ -132,7 +143,12 @@ class Tracker:
                 self.next_id += 1
         for t in self.tracks:
             t.leds = None
-            if frame is not None and not t.missing and t.digit == 4 and t.last.four_score > 0.63:
+            if (
+                frame is not None
+                and not t.missing
+                and t.digit in PRINT_DIGITS
+                and t.last.score_for(t.digit) > 0.63
+            ):
                 t.leds = chamfer_points(frame, t.quad)
         # Keep the detail panels on one track until it disappears.
         choices = sorted(

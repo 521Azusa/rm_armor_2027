@@ -18,10 +18,16 @@ from main import Video
 COUNT = 180
 
 
-def frames(camera):
+def frames(camera, digit=4):
     # Manual lamp centreline intersections on the supplied sticker photo.
-    ref = cv.imread(str(ROOT / "samples/board4.png"))[720:1490, 95:960]
-    src = np.float32([[217, 832], [864, 837], [849, 1374], [220, 1398]]) - np.float32([95, 720])
+    if digit == 7:
+        ref = cv.imread(str(ROOT / "samples/board7.png"))
+        src = np.float32([[79, 95], [777, 72], [783, 680], [108, 692]])
+        cut = 705
+    else:
+        ref = cv.imread(str(ROOT / "samples/board4.png"))[720:1490, 95:960]
+        src = np.float32([[217, 832], [864, 837], [849, 1374], [220, 1398]]) - np.float32([95, 720])
+        cut = 695
     for i in range(COUNT):
         a = 2 * np.pi * i / COUNT
         pitch, yaw, roll = np.radians([9 * np.cos(a), 47 * np.sin(a), 56 * np.sin(2 * a)])
@@ -38,7 +44,7 @@ def frames(camera):
         mode = "full"
         if 63 <= i < 81:
             img = ref.copy()
-            img[:, 695:] = 65
+            img[:, cut:] = 65
             mode = "right"
         img = cv.warpPerspective(
             img, cv.getPerspectiveTransform(src, dst), (640, 480), borderValue=(57, 48, 40)
@@ -50,7 +56,7 @@ def frames(camera):
         yield img, mode, R, t
 
 
-def run(output=None):
+def run(output=None, digit=4):
     cv.setNumThreads(4)
     cam = Camera.create((640, 480), BOARD4_SPAN_MM)
     tr = Tracker()
@@ -62,9 +68,9 @@ def run(output=None):
     counts = Counter()
     errors = []
     try:
-        for i, (frame, mode, R, t) in enumerate(frames(cam)):
+        for i, (frame, mode, R, t) in enumerate(frames(cam, digit)):
             start = perf_counter()
-            ts = tr.step([a for a in d(frame) if a.digit == 4], frame)
+            ts = tr.step([a for a in d(frame) if a.digit == digit], frame)
             engine.step(frame, ts)
             ms = 1000 * (perf_counter() - start)
             o = ts[0].observation if ts else None
@@ -95,7 +101,8 @@ def run(output=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-o", type=Path, help="Optional MP4 preview")
+    parser.add_argument("--digit", type=int, choices=(4, 7), default=4)
     args = parser.parse_args()
     if args.o and args.o.suffix.lower() != ".mp4":
         parser.error("Please specify an MP4 output")
-    run(args.o)
+    run(args.o, args.digit)

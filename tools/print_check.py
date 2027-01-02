@@ -9,12 +9,16 @@ from armor.detect import Detector
 import collections
 
 cv.setNumThreads(4)
-im = cv.imread(str(ROOT / "samples/board4.png"))[746:1450, 137:938]
-# Manual straight-line intersections estimated from the bright dot centres.
-src = np.float32([[217, 832], [864, 837], [849, 1374], [220, 1398]]) - [137, 746]
 
 
-def examples():
+def examples(digit=4):
+    # Independent manual intersections of the LED centrelines.
+    if digit == 7:
+        im = cv.imread(str(ROOT / "samples/board7.png"))
+        src = np.float32([[79, 95], [777, 72], [783, 680], [108, 692]])
+    else:
+        im = cv.imread(str(ROOT / "samples/board4.png"))[746:1450, 137:938]
+        src = np.float32([[217, 832], [864, 837], [849, 1374], [220, 1398]]) - [137, 746]
     for size in [32, 56, 114, 220, 380]:
         for tilt in [0, 0.3, 0.55, 0.72]:
             for roll in [-16, 8]:
@@ -39,18 +43,23 @@ def examples():
 
 
 if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--digit", choices=(4, 7), type=int, default=4)
+    digit = parser.parse_args().digit
     detector = Detector()
     misses = collections.Counter()
     count = correct = extra = 0
-    for case, q, image in examples():
+    for case, q, image in examples(digit):
         count += 1
         results = detector(image)
         near = [d for d in results if np.linalg.norm(d.quad.mean(0) - q.mean(0)) < 0.3 * case[0]]
         extra += len(results) - len(near)
-        if len(near) == 1 and near[0].team == "red" and near[0].digit == 4:
+        if len(near) == 1 and near[0].team == "red" and near[0].digit == digit:
             correct += 1
         else:
             misses[case[0]] += 1
     print(
-        f"Single-print variants: {correct}/{count}, extra regions: {extra}, failures by height: {dict(misses)}"
+        f"Red {digit} variants: {correct}/{count}, extra regions: {extra}, failures by height: {dict(misses)}"
     )

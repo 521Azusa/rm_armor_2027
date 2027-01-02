@@ -4,8 +4,8 @@ from pathlib import Path
 import cv2 as cv
 import numpy as np
 from .synthetic import UNIT, panel
-from .print_panel import recover_print
-from .geometry import fit_border, dot_evidence, refine_dots
+from .print_panel import recover_prints
+from .geometry import PRINT_DIGITS, fit_border, dot_scores, orient_print, refine_dots
 
 MODEL = Path(__file__).resolve().parents[1] / "models/panel.onnx"
 CORNERS = UNIT * 32 + 8
@@ -25,6 +25,25 @@ class Detection:
     net: Reading | None
     quality: float
     four_score: float = 0.0
+    seven_score: float = 0.0
+
+    def score_for(self, digit):
+        if digit == 4:
+            return self.four_score
+        if digit == 7:
+            return self.seven_score
+        return 0.0
+
+    @classmethod
+    def local_print(cls, team, quad, digit, score):
+        return cls(
+            team,
+            Reading(quad, digit, score),
+            None,
+            0.85 * score,
+            score if digit == 4 else 0.0,
+            score if digit == 7 else 0.0,
+        )
 
     @property
     def quad(self):
@@ -34,8 +53,11 @@ class Detection:
 
     @property
     def digit(self):
-        if self.four_score >= 0.75:
-            return 4
+        if (
+            max(self.four_score, self.seven_score) >= 0.75
+            and abs(self.four_score - self.seven_score) >= 0.08
+        ):
+            return 4 if self.four_score > self.seven_score else 7
         if (
             self.net is not None
             and self.net.digit is not None
@@ -155,7 +177,7 @@ def suppress_duplicates(detections):
     """Prefer a complete dot grid over a nested contour of the same panel."""
 
     def rank(d):
-        return (d.digit == 4 and d.four_score >= 0.68, d.quality)
+        return (d.score_for(d.digit) >= 0.68, d.quality)
 
     kept = []
     for d in sorted(detections, key=rank, reverse=True):
@@ -187,7 +209,7 @@ class Detector:
             inner = initial[12:37, 12:37]
             if int(inner.max()) - int(inner.min()) < 17 or inner.std() < 7:
                 return
-            if dot_evidence(score, q) < 0.15:
+            if max(dot_scores(score, q).values()) < 0.15:
                 return
         loc, consistency = refine(initial)
         if consistency < 0.65 or not cv.isContourConvex(loc):
@@ -214,25 +236,22 @@ class Detector:
         if solid_spot(inside, dark, bright):
             return
         corners = fit_border(score, corners)
-        # The uppermost image edge changes when the sticker rolls. Re-index
-        # only with positive evidence from the 4 glyph, including at startup.
-        if dot_evidence(score, corners) < 0.68:
-            best, shift = max(
-                (dot_evidence(score, np.roll(corners, k, axis=0)), k) for k in (1, 2, 3)
-            )
-            if best >= 0.78:
-                corners = np.roll(corners, shift, axis=0)
-                q = np.roll(q, shift, axis=0)
-                back = cv.getPerspectiveTransform(CORNERS, q)
-                initial = cv.warpPerspective(score, cv.getPerspectiveTransform(q, CORNERS), (48, 48))
+        _, shift = orient_print(score, corners)
+        if shift:
+            corners = np.roll(corners, shift, axis=0)
+            q = np.roll(q, shift, axis=0)
+            back = cv.getPerspectiveTransform(CORNERS, q)
+            initial = cv.warpPerspective(score, cv.getPerspectiveTransform(q, CORNERS), (48, 48))
         corners = refine_dots(channel, green, corners)
         roi = cv.warpPerspective(score, cv.getPerspectiveTransform(corners, CORNERS), (48, 48))
-        evidence = dot_evidence(score, corners)
+        scores = dot_scores(score, corners)
+        winner = max(scores, key=scores.get)
+        evidence = scores[winner] if abs(scores[4] - scores[7]) >= 0.08 else 0.0
         if faint and evidence < 0.63:
             return
         sims = np.einsum("ij,j->i", self.templates, feature(roi)).reshape(10, -1).max(1)
         if evidence > 0.65:
-            sims[4] = max(sims[4], evidence)
+            sims[winner] = max(sims[winner], evidence)
         d = int(sims.argmax())
         match = float(sims[d])
         edge = Reading(corners, d if match > 0.49 else None, match)
@@ -254,7 +273,7 @@ class Detector:
         if match < 0.22 and (neural is None or neural.digit is None):
             return
         quality = 0.35 * consistency + 0.35 * max(0, match) + 0.3 * min(1, level.min() / 190)
-        return Detection(team, edge, neural, float(quality), evidence)
+        return Detection(team, edge, neural, float(quality), scores[4], scores[7])
 
     def __call__(self, frame):
         b, g, r = cv.split(frame)
@@ -293,25 +312,23 @@ class Detector:
                     ):
                         continue
                     result = self.estimate(score, q, team, channel, g, True)
-                    if result and result.digit == 4:
+                    if result and result.digit in PRINT_DIGITS:
                         found.append(result)
-            primary = next(
-                (v for v in found if v.team == team and v.digit == 4 and v.four_score > 0.68), None
-            )
-            if primary is None:
-                recovered = recover_print(channel, g, other, self.min_side)
-                if recovered is not None:
-                    quad, match = recovered
-                    primary = Detection(team, Reading(quad, 4, match), None, 0.9 * match, match)
-                    found.append(primary)
-            if primary is not None:
-                # A broken perimeter sometimes leaves the numeral as a separate
-                # candidate. Do not spawn a second track inside a verified plate.
-                found = [
-                    v
-                    for v in found
-                    if v is primary
-                    or v.team != team
-                    or cv.pointPolygonTest(primary.quad, tuple(v.quad.mean(0)), False) < 0
-                ]
+            verified = [v for v in found if v.team == team and v.score_for(v.digit) > 0.68]
+            if not set(PRINT_DIGITS).issubset({v.digit for v in verified}):
+                for quad, scores in recover_prints(
+                    channel, g, other, self.min_side, [v.quad for v in verified]
+                ):
+                    digit = max(scores, key=scores.get)
+                    match = scores[digit]
+                    found.append(
+                        Detection(
+                            team,
+                            Reading(quad, digit, match),
+                            None,
+                            0.9 * match,
+                            scores[4],
+                            scores[7],
+                        )
+                    )
         return suppress_duplicates(found)

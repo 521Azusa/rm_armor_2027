@@ -60,10 +60,19 @@ def projected_center(quad):
     return a + u * ((b[0] - a[0]) * v[1] - (b[1] - a[1]) * v[0]) / den
 
 
-def dot_template():
+PRINT_DIGITS = (4, 7)
+
+
+def dot_template(digit=4):
     """Panel inferred from the supplied print. Rows/columns include the border."""
     grid = np.zeros((16, 18), "f")
     grid[2:14, 10:13] = 1
+    if digit == 7:
+        # Eight dots across for three rows, then three columns down the right.
+        grid[2:5, 5:13] = 1
+        return grid
+    if digit != 4:
+        raise ValueError(f"No dot template for {digit}")
     grid[2, 10] = 0
     for row in range(3, 10):
         grid[row, 13 - row : 15 - row] = 1
@@ -71,19 +80,48 @@ def dot_template():
     return grid
 
 
-def dot_evidence(score, quad):
+def _template_vector(digit):
+    pattern = dot_template(digit)[1:-1, 1:-1]
+    pattern -= pattern.mean()
+    return (pattern / np.linalg.norm(pattern)).ravel()
+
+
+_PATTERNS = np.stack([_template_vector(d) for d in PRINT_DIGITS])
+
+
+def dot_scores(score, quad):
     # Accumulate over each cell, including a pale or clipped LED core.
     h = cv.getPerspectiveTransform(UNIT * np.float32([17, 15]) * 6 + 3, quad)
     tile = cv.warpPerspective(score, h, (108, 96), flags=cv.INTER_LINEAR | cv.WARP_INVERSE_MAP)
     cells = tile.reshape(16, 6, 18, 6).mean((1, 3))
     inner = cells[1:-1, 1:-1]
     inner = inner - inner.mean()
-    return float(np.sum(inner * FOUR) / (np.linalg.norm(inner) + 1e-5))
+    values = _PATTERNS @ inner.ravel() / (np.linalg.norm(inner) + 1e-5)
+    scores = dict(zip(PRINT_DIGITS, map(float, values)))
+    # A 3 can share the top and right strokes. The 7 has a dark lower-left
+    # region, including the rows where a 3 or 4 would have a crossbar.
+    if scores[7] > 0.40:
+        top = cells[2:5, 5:9].mean()
+        bottom = cells[10:14, 5:9].mean()
+        if top - bottom < 0.90 * np.std(inner):
+            scores[7] = 0.0
+    return scores
 
 
-FOUR = dot_template()[1:-1, 1:-1]
-FOUR -= FOUR.mean()
-FOUR /= np.linalg.norm(FOUR)
+def dot_evidence(score, quad, digit=4):
+    return dot_scores(score, quad)[digit]
+
+
+def orient_print(score, quad, threshold=0.78):
+    """The same orientation must explain the border and the digit inside it."""
+    best = max(dot_scores(score, quad).values())
+    shift = 0
+    if best < 0.68:
+        for k in (1, 2, 3):
+            value = max(dot_scores(score, np.roll(quad, k, axis=0)).values())
+            if value >= threshold and value > best:
+                best, shift = value, k
+    return best, shift
 
 
 def refine_dots(channel, green, quad):

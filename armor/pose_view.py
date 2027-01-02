@@ -154,6 +154,23 @@ class PoseView:
         for tr in reversed(tracks):
             if tr.observation is not None:
                 paint(view, tr.observation, ratio, shift)
+                if len(tracks) > 1:
+                    points = tr.observation.uv * ratio + shift
+                    x = int(np.clip(points[:, 0].mean() - 55, 0, view.shape[1] - 110))
+                    y = int(points[:, 1].min()) - 44
+                    if y < 0:
+                        y = int(np.clip(points[:, 1].max() + 12, 0, view.shape[0] - 30))
+                    view[y : y + 30, x : x + 110] = NAVY
+                    dot(view, (x + 13, y + 15), 5, track_color(tr))
+                    text(
+                        view,
+                        x + 26,
+                        y + 15,
+                        f"{'R' if tr.last.team=='red' else 'B'} {tr.digit if tr.digit is not None else '?'}   #{tr.id:02d}",
+                        16,
+                        WHITE,
+                        True,
+                    )
         crop = a[140:477, 928:1410]
         if obs:
             q = t.quad if t.flow else t.last.quad
